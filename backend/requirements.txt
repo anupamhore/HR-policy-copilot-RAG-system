@@ -1,0 +1,35 @@
+fastapi
+uvicorn[standard]
+python-multipart
+
+# LangChain ecosystem
+langchain
+langchain-core
+langchain-openai
+langchain-groq
+langchain-chroma
+langchain-community
+langchain-text-splitters
+langgraph
+
+# Vector DB
+chromadb
+
+# PDF parsing
+pdfplumber
+pymupdf
+
+# Database
+psycopg2-binary
+sqlalchemy
+alembic
+
+# Utilities
+python-dotenv
+pydantic
+pydantic-settings
+httpx
+aiofiles
+tenacity
+
+# Email — smtplib is Python stdlib, no install needed
