@@ -25,6 +25,7 @@ class PolicyDocument(Base):
     page_count = Column(Integer, nullable=False)
     char_count = Column(Integer, nullable=False)
     chunk_count = Column(Integer, nullable=False)
+    pdf_bytes = Column(String, nullable=True)                      # Base64-encoded raw PDF for diffs
     uploaded_at = Column(DateTime, default=datetime.utcnow)
     metadata_json = Column(JSON, default=dict)                     # extra info
 

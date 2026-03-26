@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 
@@ -133,6 +134,9 @@ async def upload_policy(
     # Parse the new document
     parsed = parse_pdf(file_bytes, filename)
 
+    # Encode PDF bytes as base64 for storage
+    pdf_bytes_b64 = base64.b64encode(file_bytes).decode('utf-8')
+
     # Save to DB
     doc = PolicyDocument(
         base_name=base_name,
@@ -141,6 +145,7 @@ async def upload_policy(
         page_count=parsed.page_count,
         char_count=parsed.char_count,
         chunk_count=0,  # updated after ingestion
+        pdf_bytes=pdf_bytes_b64,  # Store raw PDF for diffs
         metadata_json={"version": version, "base_name": base_name},
     )
     db.add(doc)
@@ -164,19 +169,13 @@ async def upload_policy(
 
     triggered_diff = False
     if prev_doc and version > 1:
-        # We need the bytes of the old document — fetch from re-parsing
-        # (We store filename; here we re-query bytes is not possible post-upload,
-        #  so we use ChromaDB chunks to reconstruct text for diff OR store bytes)
-        # DESIGN: For simplicity we trigger diff in background using both filenames.
-        # The background task re-parses; actual bytes need to be stored or re-read.
-        # We pass placeholders; the background task will use chunk-text comparison.
         logger.info(
             "Version bump detected: %s v%s → v%s. Scheduling diff.",
             base_name, prev_doc.version, version,
         )
         from db.models import _SessionLocal
         background_tasks.add_task(
-            _background_diff_with_chunks,
+            _background_diff_with_pdf,
             base_name=base_name,
             old_version=prev_doc.version,
             new_version=version,
@@ -197,6 +196,108 @@ async def upload_policy(
         "chunk_count": chunk_count,
         "diff_triggered": triggered_diff,
     }
+
+
+def _background_diff_with_pdf(
+    old_doc_id: str,
+    new_doc_id: str,
+    base_name: str,
+    old_version: int,
+    new_version: int,
+    old_page_count: int,
+    new_page_count: int,
+    db_session_factory,
+):
+    """
+    Background diff using stored PDF bytes.
+    1. Fetch PolicyDocument records from DB
+    2. Decode base64 PDF bytes
+    3. Parse both PDFs fully (preserving tables and structure)
+    4. Compute structured diff
+    5. Generate summary via Groq
+    6. Save to PolicyDiff and send email
+    """
+    from core.config import get_settings
+    from core.constants import GROQ_MODEL
+    from langchain_core.messages import HumanMessage
+    from langchain_groq import ChatGroq
+
+    settings = get_settings()
+    db = db_session_factory()
+    
+    try:
+        # Fetch both documents
+        old_doc = db.query(PolicyDocument).filter(PolicyDocument.id == old_doc_id).first()
+        new_doc = db.query(PolicyDocument).filter(PolicyDocument.id == new_doc_id).first()
+        
+        if not old_doc or not old_doc.pdf_bytes:
+            logger.error("Old document %s not found or has no pdf_bytes", old_doc_id)
+            return
+        if not new_doc or not new_doc.pdf_bytes:
+            logger.error("New document %s not found or has no pdf_bytes", new_doc_id)
+            return
+        
+        # Decode PDF bytes from base64
+        try:
+            old_bytes = base64.b64decode(old_doc.pdf_bytes)
+            new_bytes = base64.b64decode(new_doc.pdf_bytes)
+        except Exception as exc:
+            logger.error("Failed to decode PDF bytes: %s", exc)
+            return
+        
+        # Parse both PDFs with full fidelity (tables preserved)
+        old_parsed = parse_pdf(old_bytes, old_doc.filename)
+        new_parsed = parse_pdf(new_bytes, new_doc.filename)
+        
+        # Compute diff
+        diff = compute_diff(old_parsed, new_parsed, base_name, old_version, new_version)
+        
+        if not diff.has_changes:
+            logger.info("No changes detected for %s v%s→v%s", base_name, old_version, new_version)
+            return
+        
+        # Generate human-readable summary via Groq
+        llm = ChatGroq(
+            model=GROQ_MODEL,
+            api_key=settings.groq_api_key,
+            temperature=0.2,
+            max_tokens=1200,
+        )
+        prompt = build_diff_prompt(diff)
+        try:
+            resp = llm.invoke([HumanMessage(content=prompt)])
+            diff_summary = resp.content.strip()
+        except Exception as exc:
+            logger.error("LLM diff summary failed: %s", exc)
+            diff_summary = "Policy changes detected — please review the new version manually."
+        
+        # Persist to DB
+        policy_diff = PolicyDiff(
+            base_name=base_name,
+            old_version=old_version,
+            new_version=new_version,
+            old_doc_id=old_doc_id,
+            new_doc_id=new_doc_id,
+            diff_summary=diff_summary,
+            diff_detail=diff.to_dict(),
+            page_count_old=diff.old_page_count,
+            page_count_new=diff.new_page_count,
+        )
+        db.add(policy_diff)
+        db.commit()
+        diff_id = policy_diff.id
+        
+        # Send email
+        email_ok = send_policy_change_email(base_name, old_version, new_version, diff_summary)
+        if email_ok:
+            policy_diff.email_sent = True
+            db.commit()
+        
+        logger.info("Diff computed successfully (id=%s), email_sent=%s", diff_id, email_ok)
+    except Exception as exc:
+        logger.error("Background diff task failed: %s", exc)
+    finally:
+        db.close()
 
 
 def _background_diff_with_chunks(
